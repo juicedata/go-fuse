@@ -85,6 +85,7 @@ type Server struct {
 	loops        sync.WaitGroup
 	writes       int64
 	shutdown     bool
+	wakeupErrs   int64 // failed df attempts during the latest Shutdown
 
 	ready chan error
 
@@ -651,6 +652,9 @@ func (ms *Server) Wait() {
 func (ms *Server) wakeupReader() {
 	cmd := exec.Command("df", ms.mountPoint)
 	if err := cmd.Start(); err != nil {
+		if atomic.AddInt64(&ms.wakeupErrs, 1) == 1 {
+			log.Printf("wakeup reader: start df %s: %s", ms.mountPoint, err)
+		}
 		return
 	}
 
@@ -705,6 +709,7 @@ func (ms *Server) checkRequestTimeout(timeout time.Duration) {
 func (ms *Server) Shutdown() bool {
 	log.Printf("try to restart gracefully")
 	start := time.Now()
+	atomic.StoreInt64(&ms.wakeupErrs, 0)
 	ms.reqMu.Lock()
 	ms.shutdown = true
 	readers := ms.reqReaders
@@ -730,8 +735,8 @@ func (ms *Server) Shutdown() bool {
 			}
 		}
 		if time.Since(start) > time.Second*10 {
-			log.Printf("FUSE session is still busy (%d readers, %d requests, %d writers) after 10 seconds, give up",
-				readers, reqs, atomic.LoadInt64(&ms.writes))
+			log.Printf("FUSE session of %s is still busy (%d readers, %d requests, %d writers, %d df errors) after 10 seconds, give up",
+				ms.mountPoint, readers, reqs, atomic.LoadInt64(&ms.writes), atomic.LoadInt64(&ms.wakeupErrs))
 			ms.reqMu.Lock()
 			ms.shutdown = false
 			ms.reqMu.Unlock()
