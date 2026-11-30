@@ -11,10 +11,6 @@ jobs:
     strategy:
       matrix:
         go:
-          - "1.16.x" # Golang upstream stable
-          - "1.17.x" # Golang upstream stable
-          - "1.18.x" # Golang upstream stable
-          - "1.19.x" # Golang upstream stable
           - "1.20.x" # Golang upstream stable
         GOMAXPROCS:
           - ""  # Use all cpus (default).
@@ -47,5 +43,34 @@ jobs:
           sudo ln -sf /etc/apparmor.d/fusermount3 /etc/apparmor.d/disable/
         fi
 
-    # Actual test steps are in all.bash
-    - run: GOMAXPROCS="${{ matrix.GOMAXPROCS }}" ./all.bash
+    # DEBUG: locate hang in fuse/test
+    - name: Debug fuse/test hang
+      run: |
+        uname -a
+        go test -c -o /tmp/fusetest ./fuse/test
+        cd fuse/test
+        GOMAXPROCS="${{ matrix.GOMAXPROCS }}" GOTRACEBACK=all /tmp/fusetest -test.v -test.count 1 -test.timeout 4m > /tmp/out.log 2>&1 &
+        pid=$!
+        for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 5; done
+        if kill -0 $pid 2>/dev/null; then
+          echo "===== HUNG, last test output"
+          tail -40 /tmp/out.log
+          echo "===== processes"
+          ps -eLo pid,tid,stat,wchan:40,cmd | grep -E "fusetest|fusermount|flock|tail|sh -c" | grep -v grep
+          echo "===== kernel stacks of test process"
+          for t in /proc/$pid/task/*; do echo "--- $t $(awk '{print $3}' $t/stat) $(cat $t/wchan)"; sudo cat $t/stack; done
+          echo "===== other D-state tasks"
+          for p in $(ps -eo pid,stat | awk '$2 ~ /D/ {print $1}'); do echo "--- $p $(cat /proc/$p/cmdline | tr '\0' ' ')"; sudo cat /proc/$p/stack; done
+          echo "===== fuse connections"
+          grep -H . /sys/fs/fuse/connections/*/waiting || true
+          cat /proc/self/mountinfo | grep fuse || true
+          echo "===== SIGQUIT"
+          kill -QUIT $pid; sleep 10
+          echo "===== abort fuse connections"
+          for c in /sys/fs/fuse/connections/*/abort; do echo 1 | sudo tee $c; done
+          sleep 10
+          kill -9 $pid || true
+        fi
+        echo "===== full test output"
+        cat /tmp/out.log
+        exit 1
