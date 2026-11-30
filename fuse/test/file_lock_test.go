@@ -19,6 +19,7 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/hanwen/go-fuse/v2/fuse/nodefs"
 	"github.com/hanwen/go-fuse/v2/internal/testutil"
+	"golang.org/x/sys/unix"
 )
 
 func TestFlockExclusive(t *testing.T) {
@@ -54,18 +55,46 @@ func TestFlockExclusive(t *testing.T) {
 		return
 	}
 
-	_, err = runExternalFlock(cmd, tc.mountFile)
+	_, err = runExternalFlock(cmd, tc.mountFile, f)
 	if err == nil {
 		t.Errorf("Expected flock to fail, but it did not")
 	}
 }
 
-func runExternalFlock(flockPath, fname string) ([]byte, error) {
+// clearCloexec makes f survive execve. Since Linux 7.0, execve closes
+// O_CLOEXEC fds before releasing the vfork()ing parent (os/exec uses
+// vfork). Closing a FUSE file sends FLUSH, which must be served by this
+// process while the forking thread still holds its P, so the test
+// deadlocks with GOMAXPROCS=1 (or a pending stop-the-world). Inherited
+// fds are only closed when the child exits, after vfork has returned.
+func clearCloexec(f *os.File) error {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var errno error
+	if err := rc.Control(func(fd uintptr) {
+		_, errno = unix.FcntlInt(fd, unix.F_SETFD, 0)
+	}); err != nil {
+		return err
+	}
+	return errno
+}
+
+// runExternalFlock runs flock on fname. inherit lists other open
+// FUSE-backed files, which must not be closed during execve.
+func runExternalFlock(flockPath, fname string, inherit ...*os.File) ([]byte, error) {
 	f, err := os.OpenFile(fname, os.O_WRONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+
+	for _, g := range append(inherit, f) {
+		if err := clearCloexec(g); err != nil {
+			return nil, err
+		}
+	}
 
 	// in order to test the lock property we must use cmd.ExtraFiles (instead of passing the actual file)
 	// if we were to pass the file then this flock command would fail to place the lock (returning a
