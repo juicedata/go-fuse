@@ -11,8 +11,13 @@ jobs:
     strategy:
       matrix:
         go:
+          - "1.16.x" # Golang upstream stable
+          - "1.17.x" # Golang upstream stable
+          - "1.18.x" # Golang upstream stable
+          - "1.19.x" # Golang upstream stable
           - "1.20.x" # Golang upstream stable
         GOMAXPROCS:
+          - ""  # Use all cpus (default).
           - "1" # Single-cpu mode. Some failures are only visible like this.
       # Don't cancel everything when one Go version fails
       fail-fast: false
@@ -42,35 +47,5 @@ jobs:
           sudo ln -sf /etc/apparmor.d/fusermount3 /etc/apparmor.d/disable/
         fi
 
-    # DEBUG: locate hang in fuse/test
-    - name: Debug fuse/test hang
-      run: |
-        uname -a
-        go version
-        go test -c -o /tmp/fusetest ./fuse/test
-        cd fuse/test
-        GOMAXPROCS="${{ matrix.GOMAXPROCS }}" /tmp/fusetest -test.v -test.count 1 -test.run 'TestFlock' > /tmp/out.log 2>&1 &
-        pid=$!
-        for i in $(seq 1 12); do kill -0 $pid 2>/dev/null || break; sleep 5; done
-        if kill -0 $pid 2>/dev/null; then
-          echo "===== HUNG"
-          ps -eLo pid,ppid,tid,stat,wchan:40,cmd | grep -E "fusetest|flock" | grep -v -E "grep|futex_do_wait"
-          for p in $(pgrep -f /tmp/fusetest); do
-            echo "############ PID $p cmdline=$(tr '\0' ' ' < /proc/$p/cmdline)"
-            sudo ls -l /proc/$p/fd
-            for t in /proc/$p/task/*; do
-              st=$(awk '{print $3}' $t/stat)
-              [ "$st" = "S" ] && grep -q futex $t/wchan && continue
-              echo "--- $t state=$st wchan=$(cat $t/wchan)"
-              echo "syscall: $(sudo cat $t/syscall)"
-              sudo cat $t/stack
-            done
-          done
-          grep -H . /sys/fs/fuse/connections/*/waiting || true
-          for c in /sys/fs/fuse/connections/*/abort; do echo 1 | sudo tee $c; done
-          sleep 5; kill -9 $pid || true
-          echo "===== test output"
-          tail -60 /tmp/out.log
-          exit 1
-        fi
-        tail -60 /tmp/out.log
+    # Actual test steps are in all.bash
+    - run: GOMAXPROCS="${{ matrix.GOMAXPROCS }}" ./all.bash
