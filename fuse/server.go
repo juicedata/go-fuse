@@ -735,7 +735,7 @@ func (ms *Server) Shutdown() bool {
 			}
 		}
 		if time.Since(start) > time.Second*10 {
-			log.Printf("FUSE session of %s is still busy (%d readers, %d requests, %d writers, %d df errors) after 10 seconds, give up",
+			log.Printf("FUSE session of %s is still busy (%d readers, %d requests, %d writers, %d df start errors) after 10 seconds, give up",
 				ms.mountPoint, readers, reqs, atomic.LoadInt64(&ms.writes), atomic.LoadInt64(&ms.wakeupErrs))
 			ms.reqMu.Lock()
 			ms.shutdown = false
