@@ -85,7 +85,6 @@ type Server struct {
 	loops        sync.WaitGroup
 	writes       int64
 	shutdown     bool
-	wakeupErrs   int64 // failed df attempts during the latest Shutdown
 
 	ready chan error
 
@@ -490,8 +489,9 @@ func (ms *Server) getRootInode() (int, error) {
 func (ms *Server) checkLostRequests() {
 	go func() {
 		// issue a few requests to interrupt lost ones
+		df := ms.lookupDf()
 		for i := 0; i < 30; i++ {
-			ms.wakeupReader()
+			ms.wakeupReader(df)
 			time.Sleep(time.Millisecond * 100)
 		}
 	}()
@@ -649,12 +649,36 @@ func (ms *Server) Wait() {
 	ms.loops.Wait()
 }
 
-func (ms *Server) wakeupReader() {
-	cmd := exec.Command("df", ms.mountPoint)
-	if err := cmd.Start(); err != nil {
-		if atomic.AddInt64(&ms.wakeupErrs, 1) == 1 {
-			log.Printf("wakeup reader: start df %s: %s", ms.mountPoint, err)
+var dfFallbackPaths = []string{
+	"/usr/bin/df",
+	"/bin/df",
+	"/usr/sbin/df",
+	"/sbin/df",
+	"/usr/local/sbin/df",
+	"/usr/local/bin/df",
+}
+
+func (ms *Server) lookupDf() string {
+	if df, err := exec.LookPath("df"); err == nil {
+		return df
+	}
+	for _, path := range dfFallbackPaths {
+		if df, err := exec.LookPath(path); err == nil {
+			return df
 		}
+	}
+	log.Printf("cannot wakeup FUSE reader of %s: df not found in PATH nor in %s",
+		ms.mountPoint, strings.Join(dfFallbackPaths, ", "))
+	return ""
+}
+
+func (ms *Server) wakeupReader(df string) {
+	if df == "" {
+		return
+	}
+	cmd := exec.Command(df, ms.mountPoint)
+	if err := cmd.Start(); err != nil {
+		log.Printf("cannot wakeup FUSE reader of %s: start %s: %s", ms.mountPoint, df, err)
 		return
 	}
 
@@ -709,16 +733,16 @@ func (ms *Server) checkRequestTimeout(timeout time.Duration) {
 func (ms *Server) Shutdown() bool {
 	log.Printf("try to restart gracefully")
 	start := time.Now()
-	atomic.StoreInt64(&ms.wakeupErrs, 0)
 	ms.reqMu.Lock()
 	ms.shutdown = true
 	readers := ms.reqReaders
 	reqs := len(ms.reqInflight)
 	ms.reqMu.Unlock()
 
+	df := ms.lookupDf()
 	for readers > 0 || reqs > 0 || atomic.LoadInt64(&ms.writes) > 0 {
 		if readers > 0 {
-			go ms.wakeupReader()
+			go ms.wakeupReader(df)
 		} else if atomic.LoadInt64(&ms.writes) > 0 {
 			// the write could be blocked by FUSE requests, let's process them
 			time.Sleep(time.Millisecond * 100)
@@ -735,8 +759,8 @@ func (ms *Server) Shutdown() bool {
 			}
 		}
 		if time.Since(start) > time.Second*10 {
-			log.Printf("FUSE session of %s is still busy (%d readers, %d requests, %d writers, %d df start errors) after 10 seconds, give up",
-				ms.mountPoint, readers, reqs, atomic.LoadInt64(&ms.writes), atomic.LoadInt64(&ms.wakeupErrs))
+			log.Printf("FUSE session is still busy (%d readers, %d requests, %d writers) after 10 seconds, give up",
+				readers, reqs, atomic.LoadInt64(&ms.writes))
 			ms.reqMu.Lock()
 			ms.shutdown = false
 			ms.reqMu.Unlock()
